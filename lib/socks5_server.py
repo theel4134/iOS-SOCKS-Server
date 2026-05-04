@@ -3,13 +3,16 @@
 # Asyncified from https://github.com/rushter/socks5/blob/master/server.py by @nneonneo
 # IPv6 support by @philrosenthal
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import socket
 import struct
+from collections.abc import Callable, Coroutine
 from enum import IntEnum
 from io import BytesIO
-from typing import Any, BinaryIO, Callable, Coroutine
+from typing import Any, BinaryIO
 
 from . import status
 from .proxy_server import (
@@ -144,7 +147,7 @@ class UdpForwarder:
         client_addr = self.connections.get((transport, addr), None)
         if client_addr is None:
             logging.warning(
-                "%s: got packet from unknown sender %s", self.log_tag, *addr
+                "%s: got packet from unknown sender %s", self.log_tag, addr
             )
             return
 

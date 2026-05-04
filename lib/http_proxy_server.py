@@ -129,6 +129,14 @@ class AsyncHTTPProxyHandler(AsyncProxyHandler, BaseHTTPRequestHandler):
         headers = copy.copy(self.headers)
         headers["Connection"] = "close"
         del headers["Proxy-Connection"]
+        # Optional fingerprint normalization — only effective for plain HTTP
+        # (this code path); HTTPS goes through do_CONNECT and is end-to-end
+        # encrypted, so we never touch it.
+        replacement_ua = getattr(self.server, "rewrite_user_agent", None)
+        if replacement_ua:
+            if "User-Agent" in headers:
+                del headers["User-Agent"]
+            headers["User-Agent"] = replacement_ua
         s_writer.write(
             (
                 "%s %s %s\r\n"

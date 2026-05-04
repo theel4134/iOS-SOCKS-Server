@@ -1,15 +1,22 @@
 """ General base class for proxies """
 
+from __future__ import annotations
+
 import asyncio
 import random
 import socket
-from asyncio.staggered import staggered_race
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Callable, Sequence, Type
 
 from dns.asyncresolver import Resolver
 from dns.inet import af_for_address
+
+try:
+    # Private module in CPython; kept for fast happy-eyeballs implementation.
+    from asyncio.staggered import staggered_race
+except ImportError:  # pragma: no cover - removed/renamed in some Python builds
+    staggered_race = None
 
 from . import status
 
@@ -25,6 +32,69 @@ class GenericAddress:
 
 HAPPY_EYEBALLS_DELAY = 0.05  # seconds
 CONNECT_TIMEOUT = 75  # seconds
+
+# Keep idle TCP sessions alive across carrier-grade NAT (CGNAT) on Korean
+# mobile networks. SKT/KT/LGU+ typically tear down idle CGNAT mappings after
+# 5–10 minutes; sending a keepalive every ~60 s prevents long-running SOCKS
+# sessions (SSH, IRC, WebSocket, etc.) from being silently dropped.
+TCP_KEEPALIVE_IDLE = 60       # seconds before first keepalive probe
+TCP_KEEPALIVE_INTERVAL = 30   # seconds between probes
+TCP_KEEPALIVE_COUNT = 4       # probes before giving up
+
+
+def _enable_keepalive(writer: asyncio.StreamWriter) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # Disable Nagle so small interactive packets (SSH keystrokes, etc.)
+        # aren't buffered behind ACK delays — important on high-RTT cellular.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        return
+    # Per-platform tuning knobs are optional; ignore if the kernel lacks them.
+    for name, value in (
+        ("TCP_KEEPIDLE", TCP_KEEPALIVE_IDLE),       # Linux (incl. iSH)
+        ("TCP_KEEPALIVE", TCP_KEEPALIVE_IDLE),      # macOS / iOS
+        ("TCP_KEEPINTVL", TCP_KEEPALIVE_INTERVAL),
+        ("TCP_KEEPCNT", TCP_KEEPALIVE_COUNT),
+    ):
+        opt = getattr(socket, name, None)
+        if opt is None:
+            continue
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+        except OSError:
+            pass
+
+
+def _force_ttl(writer: asyncio.StreamWriter, ttl: int) -> None:
+    """Pin the IPv4 TTL / IPv6 hop limit on this socket.
+
+    Carriers sometimes flag tethered traffic by spotting a TTL delta between
+    packets the phone originates (TTL=64) and packets it forwards on behalf
+    of a tethered client (TTL=63). This proxy already terminates client TCP
+    locally and opens a fresh outbound socket — so packets leaving the phone
+    are originated, not forwarded — but we still pin the value explicitly so
+    the result is identical regardless of kernel default.
+    """
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        family = sock.family
+    except OSError:
+        return
+    try:
+        if family == socket.AF_INET:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
+        elif family == socket.AF_INET6:
+            sock.setsockopt(
+                socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, ttl
+            )
+    except OSError:
+        pass
 
 
 async def forwarder_loop(
@@ -94,13 +164,15 @@ class AsyncProxyHandler:
 class AsyncProxyServer:
     def __init__(
         self,
-        handler_class: Type[AsyncProxyHandler],
+        handler_class: type[AsyncProxyHandler],
         listen_hosts: str | Sequence[str] = ("::", "0.0.0.0"),
         listen_port: int = 9876,
         traffic_stats: status.TrafficStats | None = None,
         resolver: Resolver | None = None,
         connect_host_ipv4: str | None = None,
         connect_host_ipv6: str | None = None,
+        force_ttl: int | None = None,
+        rewrite_user_agent: str | None = None,
     ):
         self.handler_class = handler_class
         self.listen_hosts = listen_hosts
@@ -109,6 +181,8 @@ class AsyncProxyServer:
         self.resolver = resolver or Resolver()
         self.connect_host_ipv4 = connect_host_ipv4
         self.connect_host_ipv6 = connect_host_ipv6
+        self.force_ttl = force_ttl
+        self.rewrite_user_agent = rewrite_user_agent
         self.resolver_source: str | None = None
         if self.connect_host_ipv4 is not None or self.connect_host_ipv6 is not None:
             resolver_afs = [af_for_address(ns) for ns in self.resolver.nameservers]
@@ -158,19 +232,70 @@ class AsyncProxyServer:
         local_addr = (
             (self.connect_host_ipv4, 0) if self.connect_host_ipv4 is not None else None
         )
-        return await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(address[0], address[1], local_addr=local_addr),
             timeout=CONNECT_TIMEOUT,
         )
+        _enable_keepalive(writer)
+        if self.force_ttl is not None:
+            _force_ttl(writer, self.force_ttl)
+        return reader, writer
 
     async def ipv6_connect(self, address: SocketAddress) -> Connection:
         local_addr = (
             (self.connect_host_ipv6, 0) if self.connect_host_ipv6 is not None else None
         )
-        return await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(address[0], address[1], local_addr=local_addr),
             timeout=CONNECT_TIMEOUT,
         )
+        _enable_keepalive(writer)
+        if self.force_ttl is not None:
+            _force_ttl(writer, self.force_ttl)
+        return reader, writer
+
+    async def _happy_eyeballs(
+        self,
+        primary: Callable[[], "asyncio.Future[Connection]"],
+        secondary: Callable[[], "asyncio.Future[Connection]"],
+    ) -> Connection:
+        if staggered_race is not None:
+            result, _, exceptions = await staggered_race(
+                [primary, secondary], delay=HAPPY_EYEBALLS_DELAY
+            )
+            if result is not None:
+                return result
+            for exc in exceptions:
+                if exc is not None:
+                    raise exc
+            raise OSError("happy eyeballs failed with no exception")
+
+        # Fallback: launch primary, then secondary after the delay; first success wins.
+        primary_task = asyncio.create_task(primary())
+        try:
+            done, _ = await asyncio.wait(
+                {primary_task},
+                timeout=HAPPY_EYEBALLS_DELAY,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done and not primary_task.exception():
+                return primary_task.result()
+            secondary_task = asyncio.create_task(secondary())
+            done, pending = await asyncio.wait(
+                {primary_task, secondary_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                if not task.exception():
+                    for p in pending:
+                        p.cancel()
+                    return task.result()
+            # Both failed — wait for the rest and raise the first error.
+            await asyncio.gather(*pending, return_exceptions=True)
+            raise primary_task.exception() or secondary_task.exception()
+        finally:
+            if not primary_task.done():
+                primary_task.cancel()
 
     async def tcp_connect(
         self, address_type: int, address: SocketAddress
@@ -180,17 +305,10 @@ class AsyncProxyServer:
         if resolved.ipv4 is not None and resolved.ipv6 is not None:
             ipv6_addr = resolved.ipv6
             ipv4_addr = resolved.ipv4
-            # happy eyeballs
-            result, result_index, exceptions = await staggered_race(
-                [
-                    lambda: self.ipv6_connect(ipv6_addr),
-                    lambda: self.ipv4_connect(ipv4_addr),
-                ],
-                delay=HAPPY_EYEBALLS_DELAY,
+            return await self._happy_eyeballs(
+                lambda: self.ipv6_connect(ipv6_addr),
+                lambda: self.ipv4_connect(ipv4_addr),
             )
-            if not result:
-                raise exceptions[0]
-            return result
         elif resolved.ipv4 is not None:
             return await self.ipv4_connect(resolved.ipv4)
         elif resolved.ipv6 is not None:
